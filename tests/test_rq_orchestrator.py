@@ -156,9 +156,16 @@ def test_prepare_convert_sources_threads_max_file_size(monkeypatch: pytest.Monke
     )
     captured: list[int | None] = []
 
-    def _fake_expand(task_arg, *, max_file_size=None, allow_external_plugins=False):
+    def _fake_expand(
+        task_arg,
+        *,
+        max_file_size=None,
+        allow_external_plugins=False,
+        source_processor_kwargs=None,
+    ):
         assert task_arg is task
         assert allow_external_plugins is False
+        assert source_processor_kwargs is None
         captured.append(max_file_size)
         return ([], None)
 

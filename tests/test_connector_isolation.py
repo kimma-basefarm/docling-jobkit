@@ -11,6 +11,9 @@ def test_jobkit_core_only_imports_connector_contracts() -> None:
         "errors",
         "source_processor",
         "source_processor_factory",
+        # Shared staging contract used by the RQ orchestrator/worker to stage
+        # uploaded documents in S3 and to clean them up afterwards.
+        "staging",
         "target_processor",
         "target_processor_factory",
     }

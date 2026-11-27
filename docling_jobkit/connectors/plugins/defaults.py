@@ -59,6 +59,7 @@ def source_connectors():
     from docling_jobkit.connectors.sharepoint.source_processor import (
         SharePointSourceProcessor,
     )
+    from docling_jobkit.connectors.staging import StagedS3SourceProcessor
 
     connectors = [
         HttpSourceProcessor,
@@ -68,6 +69,7 @@ def source_connectors():
     ]
     for cls in (
         S3SourceProcessor,
+        StagedS3SourceProcessor,
         AzureBlobSourceProcessor,
         GoogleDriveSourceProcessor,
         GoogleCloudStorageSourceProcessor,

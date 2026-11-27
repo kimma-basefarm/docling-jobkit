@@ -7,7 +7,7 @@ import mimetypes
 import uuid
 import warnings
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import msgpack
 import redis
@@ -28,6 +28,14 @@ from docling.datamodel.service.tasks import TaskProcessingMeta, TaskType
 
 from docling_jobkit.config.target_config import PresignedConfig
 from docling_jobkit.connectors.connector_factory import get_source_connector_factory
+from docling_jobkit.connectors.staging import (
+    S3StagingCoordinates,
+    StagedS3FileSource,
+    delete_staged_prefix,
+    delete_staged_sources,
+    list_staged_task_groups,
+    upload_staged_document,
+)
 from docling_jobkit.datamodel.chunking import ChunkingExportOptions
 from docling_jobkit.datamodel.result import DoclingTaskResult
 from docling_jobkit.datamodel.task import Task, TaskSource, TaskTarget, validate_task
@@ -145,6 +153,18 @@ class RQOrchestratorConfig(BaseModel):
     presigned_config: PresignedConfig | None = None
     allowed_target_kinds: Optional[set[str]] = None
     allow_external_plugins: bool = False
+    # Storage backend for uploaded document bytes in the queue record:
+    # - "redis": embed base64-encoded file contents in the job payload (legacy).
+    # - "s3": stage uploads in an S3-compatible bucket and queue a lightweight
+    #   reference instead. Requires staging_s3_coords.
+    storage_backend: Literal["redis", "s3"] = "redis"
+    staging_s3_coords: Optional[S3StagingCoordinates] = None
+    # Tasks queued longer than this are failed and their staged files removed
+    # instead of being processed (or retried) indefinitely.
+    staging_max_age_hours: float = 36.0
+    # TTL applied to task metadata (and used for orphaned staging sweeps).
+    staging_ttl_hours: float = 48.0
+    staging_reaper_interval: float = 300.0
 
     @model_validator(mode="after")
     def validate_redis_url(self) -> "RQOrchestratorConfig":
@@ -160,6 +180,15 @@ class RQOrchestratorConfig(BaseModel):
         if self.redis_gate_concurrency is None:
             self.redis_gate_concurrency = max(
                 1, self.redis_max_connections - self.redis_gate_reserved_connections
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_staging_config(self) -> "RQOrchestratorConfig":
+        if self.storage_backend == "s3" and self.staging_s3_coords is None:
+            raise ValueError(
+                "RQOrchestratorConfig storage_backend='s3' requires "
+                "staging_s3_coords to be configured."
             )
         return self
 
@@ -276,6 +305,7 @@ class RQOrchestrator(BaseOrchestrator):
         )
         self._task_result_keys: dict[str, str] = {}
         self._rq_job_function = "docling_jobkit.orchestrators.rq.worker.docling_task"
+        self._staging_client: Any = None
         _log.info(
             f"RQ async Redis connection initialized with max_connections="
             f"{config.redis_max_connections}"
@@ -318,14 +348,24 @@ class RQOrchestrator(BaseOrchestrator):
             rq_sources: list[TaskSource] = []
             for source in sources:
                 if isinstance(source, DocumentStream):
-                    encoded_doc = await asyncio.to_thread(
-                        _encode_document_stream, source
-                    )
-                    rq_sources.append(
-                        FileSourceRequest(
-                            filename=source.name, base64_string=encoded_doc
+                    if self.config.storage_backend == "s3":
+                        rq_sources.append(
+                            await asyncio.to_thread(
+                                self._stage_document_stream,
+                                task_id,
+                                len(rq_sources),
+                                source,
+                            )
                         )
-                    )
+                    else:
+                        encoded_doc = await asyncio.to_thread(
+                            _encode_document_stream, source
+                        )
+                        rq_sources.append(
+                            FileSourceRequest(
+                                filename=source.name, base64_string=encoded_doc
+                            )
+                        )
                 else:
                     rq_sources.append(source_factory.validate_config(source))
             chunking_export_options = chunking_export_options or ChunkingExportOptions()
@@ -394,6 +434,45 @@ class RQOrchestrator(BaseOrchestrator):
         for queue in self._rq_queues.values():
             total += queue.count
         return total
+
+    def _get_staging_client(self):
+        """Lazily create the S3 client used to stage uploads."""
+        if self._staging_client is None:
+            from docling_jobkit.connectors.staging import get_staging_client
+
+            coords = self.config.staging_s3_coords
+            assert coords is not None
+            self._staging_client = get_staging_client(coords)
+        return self._staging_client
+
+    def _stage_document_stream(
+        self,
+        task_id: str,
+        index: int,
+        source: DocumentStream,
+    ) -> StagedS3FileSource:
+        """Upload document bytes to the staging bucket (storage_backend='s3').
+
+        Raises on any S3 error — the enqueue fails and the request is rejected
+        rather than falling back to embedding the file in Redis.
+        """
+        coords = self.config.staging_s3_coords
+        assert coords is not None
+        data = source.stream.read()
+        try:
+            return upload_staged_document(
+                self._get_staging_client(),
+                coords,
+                task_id,
+                index,
+                source.name,
+                data,
+            )
+        except Exception:
+            _log.exception(
+                "Failed to stage document %r for task %s in S3", source.name, task_id
+            )
+            raise
 
     async def _refresh_task_from_rq(self, task_id: str) -> None:
         task = await self.get_raw_task(task_id=task_id)
@@ -676,10 +755,15 @@ class RQOrchestrator(BaseOrchestrator):
             data = task.model_dump(mode="json", serialize_as_any=True)
             data["task_status"] = task.task_status.value
             data["processing_meta"] = meta
+            ttl = self.config.results_ttl
+            if self.config.storage_backend == "s3":
+                # Keep task metadata alive at least as long as the staging
+                # lifetime so the reaper and orphan sweep can find it.
+                ttl = max(ttl, int(self.config.staging_ttl_hours * 3600))
             await self._async_redis_conn.set(
                 f"{_TASK_METADATA_PREFIX}{task.task_id}:metadata",
                 json.dumps(data),
-                ex=self.config.results_ttl,
+                ex=ttl,
             )
         except Exception as exc:
             _log.error(f"Store task {task.task_id}: {exc}")
@@ -707,6 +791,163 @@ class RQOrchestrator(BaseOrchestrator):
                     _log.info(f"Reaped {len(to_remove)} zombie tasks from tracking")
             except Exception as exc:
                 _log.error(f"Zombie reaper error: {exc}")
+
+    # ----------------- S3 staging reaper -----------------
+
+    async def _staging_reaper_task(self) -> None:
+        """Periodic cleanup for storage_backend='s3'.
+
+        Two responsibilities:
+        - Fail and clean up tasks that have been queued longer than
+          ``staging_max_age_hours``: mark them FAILURE, delete the RQ job and
+          the staged S3 objects instead of processing (or retrying) them.
+        - Sweep the staging bucket for orphaned task groups (e.g. the API
+          crashed between upload and enqueue) whose task metadata is gone and
+          whose objects are older than ``staging_ttl_hours``.
+        """
+        _log.info(
+            f"Staging reaper starting (max_age={self.config.staging_max_age_hours}h, "
+            f"ttl={self.config.staging_ttl_hours}h)"
+        )
+        while True:
+            await asyncio.sleep(self.config.staging_reaper_interval)
+            try:
+                await self._reap_stale_staged_tasks()
+            except Exception:
+                _log.exception("Stale staged task reaper error")
+            try:
+                await self._sweep_orphaned_staging()
+            except Exception:
+                _log.exception("Orphaned staging sweep error")
+
+    async def _reap_stale_staged_tasks(self) -> None:
+        if self.config.staging_s3_coords is None:
+            return
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cutoff = now - datetime.timedelta(hours=self.config.staging_max_age_hours)
+
+        match = f"{_TASK_METADATA_PREFIX}*:metadata"
+        cursor: int | str = 0
+        while True:
+            cursor, keys = await self._async_redis_conn.scan(
+                cursor=cursor, match=match, count=100
+            )
+            for key in keys:
+                raw = await self._async_redis_conn.get(key)
+                if not raw:
+                    continue
+                try:
+                    data = json.loads(raw)
+                except Exception:
+                    _log.warning(f"Skipping unreadable task metadata key {key!r}")
+                    continue
+                if data.get("task_status") != TaskStatus.PENDING.value:
+                    continue
+                created_at = data.get("created_at")
+                if not created_at:
+                    continue
+                try:
+                    created = datetime.datetime.fromisoformat(
+                        str(created_at).replace("Z", "+00:00")
+                    )
+                except ValueError:
+                    _log.warning(
+                        f"Skipping task {data.get('task_id')!r} with "
+                        f"unparseable created_at={created_at!r}"
+                    )
+                    continue
+                if created >= cutoff:
+                    continue
+                await self._reap_stale_task(data)
+            if cursor in (0, "0", None):
+                break
+
+    async def _reap_stale_task(self, task_data: dict[str, Any]) -> None:
+        task_id = str(task_data.get("task_id"))
+        _log.warning(
+            f"Task {task_id} exceeded the staging max age "
+            f"({self.config.staging_max_age_hours}h) while queued — "
+            f"marking FAILURE and deleting its staged files"
+        )
+
+        # Delete the staged S3 objects first so a failed enqueue of the
+        # cleanup never leaves files behind for a task that is going away.
+        coords = self.config.staging_s3_coords
+        if coords is not None:
+            staged = [
+                s
+                for s in task_data.get("sources") or []
+                if isinstance(s, dict) and s.get("kind") == "staged_s3_file"
+            ]
+            if staged:
+                refs = [StagedS3FileSource.model_validate(s) for s in staged]
+
+                def _delete_staged() -> None:
+                    delete_staged_sources(self._get_staging_client(), refs)
+
+                await asyncio.to_thread(_delete_staged)
+
+        # Delete the queued RQ job so no worker picks it up anymore.
+        def _delete_job() -> None:
+            try:
+                job = Job.fetch(task_id, connection=self._redis_conn)
+                job.delete()
+            except NoSuchJobError:
+                _log.debug(f"RQ job {task_id} already gone")
+            except Exception:
+                _log.warning(
+                    f"Could not delete RQ job {task_id} during staging reaper",
+                    exc_info=True,
+                )
+
+        await asyncio.to_thread(_delete_job)
+
+        self.tasks.pop(task_id, None)
+        self._task_result_keys.pop(task_id, None)
+
+        message = (
+            f"Task staged too long: exceeded the maximum queue age of "
+            f"{self.config.staging_max_age_hours:g} hours without being "
+            f"processed. Please resubmit."
+        )
+        await self._async_redis_conn.publish(
+            self.config.sub_channel,
+            _TaskUpdate(
+                task_id=task_id,
+                task_status=TaskStatus.FAILURE,
+                error_message=message,
+            ).model_dump_json(),
+        )
+        # Store the terminal state directly so it survives even if the
+        # pub/sub listener misses the message.
+        stored = await self._get_task_from_redis(task_id)
+        if stored is not None and not stored.is_completed():
+            stored.set_status(TaskStatus.FAILURE)
+            stored.error_message = message
+            await self._store_task_in_redis(stored)
+
+    async def _sweep_orphaned_staging(self) -> None:
+        coords = self.config.staging_s3_coords
+        if coords is None:
+            return
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cutoff = now - datetime.timedelta(hours=self.config.staging_ttl_hours)
+        client = self._get_staging_client()
+
+        groups = await asyncio.to_thread(list_staged_task_groups, client, coords)
+        for task_id, newest in groups:
+            if newest is None or newest >= cutoff:
+                continue
+            exists = await self._async_redis_conn.exists(
+                f"{_TASK_METADATA_PREFIX}{task_id}:metadata"
+            )
+            if exists:
+                continue
+            _log.info(
+                f"Deleting orphaned staged objects for unknown task {task_id} "
+                f"(idle since {newest.isoformat()})"
+            )
+            await asyncio.to_thread(delete_staged_prefix, client, coords, task_id)
 
     def _build_pubsub_redis(self) -> async_redis.Redis:
         """Build the dedicated client for the task-update subscription.
@@ -986,11 +1227,15 @@ class RQOrchestrator(BaseOrchestrator):
     async def process_queue(self):
         # Create a pool of workers
         _log.debug("PubSub worker starting.")
-        pubsub_task = asyncio.create_task(self._listen_for_updates())
-        watchdog_task = asyncio.create_task(self._watchdog_task())
+        background_tasks = [
+            self._listen_for_updates(),
+            self._watchdog_task(),
+        ]
+        if self.config.storage_backend == "s3":
+            background_tasks.append(self._staging_reaper_task())
 
         # Wait for all workers to complete
-        await asyncio.gather(pubsub_task, watchdog_task)
+        await asyncio.gather(*background_tasks)
         _log.debug("PubSub worker completed.")
 
     async def delete_task(self, task_id: str):
