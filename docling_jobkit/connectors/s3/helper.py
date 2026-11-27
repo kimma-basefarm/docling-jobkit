@@ -91,11 +91,14 @@ def get_s3_connection(coords: S3Coordinates):
     )
     scheme = "https" if coords.verify_ssl else "http"
     path = "/"
-    endpoint = urlunsplit((scheme, coords.endpoint, path, "", ""))
+    # Empty endpoint means: resolve via boto3's default endpoint logic (AWS).
+    endpoint_url = None
+    if coords.endpoint.strip():
+        endpoint_url = urlunsplit((scheme, coords.endpoint, path, "", ""))
 
     client: S3Client = session.client(
         "s3",
-        endpoint_url=endpoint,
+        endpoint_url=endpoint_url,
         verify=coords.verify_ssl,
         region_name=coords.region,
         config=config,
@@ -104,7 +107,7 @@ def get_s3_connection(coords: S3Coordinates):
 
     resource: S3ServiceResource = session.resource(
         "s3",
-        endpoint_url=endpoint,
+        endpoint_url=endpoint_url,
         verify=coords.verify_ssl,
         region_name=coords.region,
         config=config,
