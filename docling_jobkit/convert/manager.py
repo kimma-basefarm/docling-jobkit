@@ -17,7 +17,7 @@ from docling.backend.docling_parse_backend import (
 )
 from docling.backend.pdf_backend import PdfDocumentBackend
 from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
-from docling.datamodel import vlm_model_specs
+from docling.datamodel import asr_model_specs, vlm_model_specs
 from docling.datamodel.backend_options import EpubBackendOptions, HTMLBackendOptions
 from docling.datamodel.base_models import DocumentStream, InputFormat
 from docling.datamodel.chart_extraction_options import ChartExtractionVlmEngineOptions
@@ -27,6 +27,7 @@ from docling.datamodel.picture_classification_options import (
 )
 from docling.datamodel.pipeline_options import (
     CodeFormulaVlmOptions,
+    VideoPipelineOptions,
     OcrOptions,
     PdfBackend,
     PdfPipelineOptions,
@@ -40,6 +41,7 @@ from docling.datamodel.pipeline_options import (
     VlmPipelineOptions,
     normalize_pdf_backend,
 )
+from docling.datamodel.pipeline_options_asr_model import ApiAsrOptions
 from docling.datamodel.pipeline_options_vlm_model import ApiVlmOptions, InlineVlmOptions
 from docling.datamodel.service.chunking import (
     ChunkingOptionType,
@@ -67,6 +69,7 @@ from docling.document_converter import (
     OdtFormatOption,
     PdfFormatOption,
     PowerpointFormatOption,
+    VideoFormatOption,
     WordFormatOption,
 )
 from docling.models.factories import (
@@ -238,6 +241,49 @@ class DoclingConverterManagerConfig(BaseModel):
         description=(
             "List of pipelines a request may use. None means all supported "
             "pipelines are allowed. Must include default_pipeline."
+        ),
+    )
+
+    # === Media (video) transcription control ===
+    # Enforced server-side: the convert API has no media/ASR fields, so requests
+    # can neither see nor override these. Transcription backend: video_asr_api_url
+    # (remote OpenAI-compatible /audio/transcriptions endpoint, takes precedence)
+    # or video_asr_preset (inline preset from docling.datamodel.asr_model_specs).
+    video_enable_diarization: bool = Field(
+        default=False,
+        description="Force speaker diarization on the video pipeline.",
+    )
+    video_speaker_labels: bool = Field(
+        default=True,
+        description=(
+            "Prefix video transcript text with the speaker label assigned by "
+            "diarization, so the labels reach markdown/RAG consumers."
+        ),
+    )
+    video_asr_api_url: Optional[str] = Field(
+        default=None,
+        description=(
+            "OpenAI-compatible /audio/transcriptions endpoint used to transcribe "
+            "video audio. When set it overrides video_asr_preset."
+        ),
+    )
+    video_asr_api_key: Optional[str] = Field(
+        default=None,
+        description="Bearer token sent to video_asr_api_url.",
+    )
+    video_asr_api_model: Optional[str] = Field(
+        default=None,
+        description=(
+            "Value of the `model` form field for video_asr_api_url, for servers "
+            "that serve several models. Omitted when empty."
+        ),
+    )
+    video_asr_preset: str = Field(
+        default="whisper_turbo",
+        description=(
+            "Inline ASR preset (name of an attribute of "
+            "docling.datamodel.asr_model_specs, e.g. whisper_turbo, whisper_large) "
+            "used when video_asr_api_url is not set."
         ),
     )
 
@@ -565,9 +611,50 @@ def _to_list_of_strings(input_value: Union[str, list[str]]) -> list[str]:
         raise ValueError("Invalid input: must be a string or a list of strings.")
 
 
+def _install_video_speaker_labels() -> None:
+    """Inline diarization speaker labels into the video transcript text.
+
+    Upstream attaches the speaker to ``TrackSource.voice`` only; neither the
+    markdown serializer (docling-core) nor Open WebUI's ``md_content``-based RAG
+    ingestion render it, so the labels would be computed and thrown away.
+    Wrapping ``docling.pipeline.video_pipeline.assign_speakers`` prefixes each
+    transcript item with ``[SPEAKER_NN] `` in every output format. No-op when
+    diarization is off (transcript items carry no speaker). Idempotent.
+    """
+    import docling.pipeline.video_pipeline as video_pipeline_module
+    from docling.utils.speaker_diarization import assign_speakers
+
+    if getattr(video_pipeline_module.assign_speakers, "_bf_speaker_labels", False):
+        return
+
+    def _assign_speakers_with_labels(transcript_items, diarization):
+        items = assign_speakers(transcript_items, diarization)
+        for item in items:
+            speaker = getattr(item, "speaker", None)
+            if speaker and item.text and not item.text.startswith(f"[{speaker}]"):
+                item.text = f"[{speaker}] {item.text}"
+        return items
+
+    _assign_speakers_with_labels._bf_speaker_labels = True  # type: ignore[attr-defined]
+    video_pipeline_module.assign_speakers = _assign_speakers_with_labels
+
+
 class DoclingConverterManager:
     def __init__(self, config: DoclingConverterManagerConfig):
         self.config = config
+
+        # Fail fast on a misconfigured video ASR preset (instead of failing on
+        # the first video conversion), and install the speaker-label wrapper.
+        if not config.video_asr_api_url:
+            preset_name = config.video_asr_preset.strip().upper()
+            if not hasattr(asr_model_specs, preset_name):
+                raise ValueError(
+                    f"Unknown video_asr_preset '{config.video_asr_preset}': must be "
+                    "an attribute of docling.datamodel.asr_model_specs "
+                    "(e.g. WHISPER_TURBO, WHISPER_LARGE)."
+                )
+        if config.video_speaker_labels:
+            _install_video_speaker_labels()
 
         self.ocr_factory = get_ocr_factory(
             allow_external_plugins=self.config.allow_external_plugins
@@ -654,6 +741,42 @@ class DoclingConverterManager:
                 backend_options=EpubBackendOptions(
                     fetch_images=include_images,
                     enable_local_fetch=include_images,
+                ),
+            )
+
+            # Media (video) transcription options — enforced server-side. The
+            # convert API has no media/ASR fields, so requests can neither see
+            # nor override these; everything comes from
+            # DoclingConverterManagerConfig (docling-serve settings / env).
+            if self.config.video_asr_api_url:
+                # Remote OpenAI-compatible transcription (e.g. a shared
+                # Whisper-Large-V3 service). API-based ASR models are gated on
+                # enable_remote_services; this endpoint is admin-configured via
+                # settings, so allow it for the video pipeline even when the
+                # serve-level flag (which guards client-requested remote
+                # models) is off.
+                video_asr_options: Any = ApiAsrOptions(
+                    url=self.config.video_asr_api_url,
+                    headers=(
+                        {"Authorization": f"Bearer {self.config.video_asr_api_key}"}
+                        if self.config.video_asr_api_key
+                        else {}
+                    ),
+                    model=self.config.video_asr_api_model,
+                    timeout=1800.0,  # long meetings on a busy server
+                )
+            else:
+                video_asr_options = getattr(
+                    asr_model_specs, self.config.video_asr_preset.strip().upper()
+                )
+            format_options[InputFormat.VIDEO] = VideoFormatOption(
+                pipeline_options=VideoPipelineOptions(
+                    enable_diarization=self.config.video_enable_diarization,
+                    enable_remote_services=(
+                        self.config.enable_remote_services
+                        or bool(self.config.video_asr_api_url)
+                    ),
+                    asr_options=video_asr_options,
                 ),
             )
 
