@@ -44,6 +44,7 @@ from docling_core.transforms.serializer.markdown import (
 )
 from docling_core.types.doc.document import DoclingDocument, ImageRefMode
 
+from docling_jobkit.convert.export import _strip_inlined_image_data
 from docling_jobkit.convert.results import (
     _build_document_completed_item,
     _export_document_as_content,
@@ -292,6 +293,10 @@ def _export_document_for_chunking(
             page_no=None,
             reference_path=output_dir,
         )
+        if image_mode == ImageRefMode.PLACEHOLDER:
+            # Video frames / PDF pictures carry full base64 data-URI images;
+            # placeholder exports must not inline them into json_content.
+            _strip_inlined_image_data(new_doc)
         document.json_content = new_doc
 
         if image_mode == ImageRefMode.REFERENCED:
