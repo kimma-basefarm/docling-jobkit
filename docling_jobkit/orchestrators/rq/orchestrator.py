@@ -105,9 +105,7 @@ def _validate_queue_routing(
     return valid
 
 
-def _match_queue_routing(
-    mimetype: str, routing: dict[str, str]
-) -> Optional[str]:
+def _match_queue_routing(mimetype: str, routing: dict[str, str]) -> Optional[str]:
     """Match a normalized mimetype against the routing map.
 
     Exact match first, then ``type/*``, then ``*/*``; iteration follows the
@@ -167,6 +165,15 @@ class RQOrchestratorConfig(BaseModel):
     # TTL applied to task metadata (and used for orphaned staging sweeps).
     staging_ttl_hours: float = 48.0
     staging_reaper_interval: float = 300.0
+
+    @model_validator(mode="after")
+    def validate_redis_url(self) -> "RQOrchestratorConfig":
+        """Fail at startup on an unparsable URL instead of at first use."""
+        try:
+            parse_redis_url(self.redis_url)
+        except ValueError as exc:
+            raise ValueError(f"Invalid redis_url: {exc}") from exc
+        return self
 
     @model_validator(mode="after")
     def validate_redis_url(self) -> "RQOrchestratorConfig":
@@ -292,7 +299,8 @@ class RQOrchestrator(BaseOrchestrator):
                 )
         if self._queue_routing:
             routing_desc = ", ".join(
-                f"{pattern} -> '{queue}'" for pattern, queue in self._queue_routing.items()
+                f"{pattern} -> '{queue}'"
+                for pattern, queue in self._queue_routing.items()
             )
             _log.info(
                 f"RQ queue routing override active: {routing_desc}; "

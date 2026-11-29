@@ -32,6 +32,8 @@ from docling_jobkit.datamodel.convert import normalize_page_range
 _log = logging.getLogger(__name__)
 from docling_jobkit.datamodel.task_meta import TaskStatus
 
+_log = logging.getLogger(__name__)
+
 
 def _resolve_source(value: Any, info: ValidationInfo) -> Any:
     if isinstance(value, DocumentStream):
