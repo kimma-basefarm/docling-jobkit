@@ -99,7 +99,9 @@ class _ProgressLogger:
         try:
             self._handle(event)
         except Exception:  # pragma: no cover — defensive; never fail a job
-            _log.debug("Progress logging failed for task %s", self._task_id, exc_info=True)
+            _log.debug(
+                "Progress logging failed for task %s", self._task_id, exc_info=True
+            )
 
     def _handle(self, event: ConversionProgressEvent) -> None:
         name = getattr(event, "document_name", "?")
@@ -108,9 +110,7 @@ class _ProgressLogger:
             self._last_logged = time.monotonic()
             return
         if event.kind == ConversionProgressKind.DOCUMENT_COMPLETED:
-            self._emit(
-                f"finished '{name}' with status {event.status.value}"
-            )
+            self._emit(f"finished '{name}' with status {event.status.value}")
             self._last_logged = time.monotonic()
             return
         if event.kind == ConversionProgressKind.PHASE_STARTED:
@@ -132,7 +132,9 @@ class _ProgressLogger:
             )
 
 
-def _start_still_working_logger(task_id: str, interval: float = 60.0) -> threading.Event:
+def _start_still_working_logger(
+    task_id: str, interval: float = 60.0
+) -> threading.Event:
     """Log a periodic "still processing" line for the whole task lifetime.
 
     Progress events only fire on pipeline milestones; long silent stretches
@@ -257,9 +259,7 @@ def _run_docling_task(
         if not task.convert_options:
             raise RuntimeError("No conversion options")
 
-        _log.info(
-            f"Task {task_id}: converting {len(convert_sources)} document(s)"
-        )
+        _log.info(f"Task {task_id}: converting {len(convert_sources)} document(s)")
         progress_logger = _ProgressLogger(task_id)
         with phase_cm("convert_documents"):
             conv_results = conversion_manager.convert_documents(

@@ -27,7 +27,6 @@ from docling.datamodel.picture_classification_options import (
 )
 from docling.datamodel.pipeline_options import (
     CodeFormulaVlmOptions,
-    VideoPipelineOptions,
     OcrOptions,
     PdfBackend,
     PdfPipelineOptions,
@@ -37,19 +36,19 @@ from docling.datamodel.pipeline_options import (
     ProcessingPipeline,
     TableFormerMode,
     TableStructureOptions,
+    VideoPipelineOptions,
     VlmConvertOptions,
     VlmPipelineOptions,
     normalize_pdf_backend,
 )
 from docling.datamodel.pipeline_options_asr_model import ApiAsrOptions
-from docling.utils.video_frame_sampling import VideoFrameSamplingMode
 from docling.datamodel.pipeline_options_vlm_model import ApiVlmOptions, InlineVlmOptions
+from docling.datamodel.progress import ProgressCallback
 from docling.datamodel.service.chunking import (
     ChunkingOptionType,
     HierarchicalChunkerOptions,
     HybridChunkerOptions,
 )
-from docling.datamodel.progress import ProgressCallback
 from docling.datamodel.service.options import ConvertDocumentsOptions
 from docling.datamodel.vlm_engine_options import (
     ApiVlmEngineOptions,
@@ -84,6 +83,7 @@ from docling.models.factories import (
 # from docling.backend.picture_classification_factory import PictureClassificationFactory
 from docling.models.inference_engines.vlm.base import VlmEngineType
 from docling.pipeline.vlm_pipeline import VlmPipeline
+from docling.utils.video_frame_sampling import VideoFrameSamplingMode
 
 from docling_jobkit.convert.export import _inject_inline_timestamps
 from docling_jobkit.datamodel.convert import normalize_page_range
@@ -339,8 +339,7 @@ class DoclingConverterManagerConfig(BaseModel):
     video_picture_description_api_model: Optional[str] = Field(
         default=None,
         description=(
-            "Model name sent in the request body to "
-            "video_picture_description_api_url."
+            "Model name sent in the request body to video_picture_description_api_url."
         ),
     )
     video_picture_description_prompt: Optional[str] = Field(
@@ -758,10 +757,22 @@ def _install_api_asr_compression() -> None:
         try:
             proc = subprocess.run(
                 [
-                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                    "-i", str(wav_path),
-                    "-vn", "-ac", "1", "-ar", "16000",
-                    "-c:a", "libopus", "-b:a", "32k",
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(wav_path),
+                    "-vn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-c:a",
+                    "libopus",
+                    "-b:a",
+                    "32k",
                     str(out_path),
                 ],
                 capture_output=True,
@@ -770,7 +781,11 @@ def _install_api_asr_compression() -> None:
         except Exception as exc:
             _log.warning("Opus transcode failed (%s); posting the WAV as-is.", exc)
             return None
-        if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
+        if (
+            proc.returncode != 0
+            or not out_path.exists()
+            or out_path.stat().st_size == 0
+        ):
             _log.warning(
                 "Opus transcode failed (rc=%s): %s; posting the WAV as-is.",
                 proc.returncode,

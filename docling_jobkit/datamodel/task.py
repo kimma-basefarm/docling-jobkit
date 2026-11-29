@@ -28,8 +28,6 @@ from docling_jobkit.datamodel.chunking import (
     ChunkingOptionType,
 )
 from docling_jobkit.datamodel.convert import normalize_page_range
-
-_log = logging.getLogger(__name__)
 from docling_jobkit.datamodel.task_meta import TaskStatus
 
 _log = logging.getLogger(__name__)

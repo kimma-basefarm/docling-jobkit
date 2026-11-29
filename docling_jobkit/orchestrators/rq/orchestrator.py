@@ -176,15 +176,6 @@ class RQOrchestratorConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def validate_redis_url(self) -> "RQOrchestratorConfig":
-        """Fail at startup on an unparsable URL instead of at first use."""
-        try:
-            parse_redis_url(self.redis_url)
-        except ValueError as exc:
-            raise ValueError(f"Invalid redis_url: {exc}") from exc
-        return self
-
-    @model_validator(mode="after")
     def resolve_redis_gate_concurrency(self) -> "RQOrchestratorConfig":
         if self.redis_gate_concurrency is None:
             self.redis_gate_concurrency = max(
