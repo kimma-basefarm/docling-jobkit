@@ -306,6 +306,60 @@ class DoclingConverterManagerConfig(BaseModel):
         default=200,
         description="Maximum number of frames sampled per video when video_generate_frame_images is on.",
     )
+    video_picture_description_enabled: bool = Field(
+        default=False,
+        description=(
+            "Run picture description (a VLM) over the sampled video frames and "
+            "attach the descriptions to the document, so what was shown on "
+            "screen becomes searchable text. Requires frames to be sampled "
+            "(video_generate_frame_images=true)."
+        ),
+    )
+    video_picture_description_preset: str = Field(
+        default="smolvlm",
+        description=(
+            "Inline VLM preset for video picture description when "
+            "video_picture_description_api_url is not set (docling preset id, "
+            "e.g. smolvlm)."
+        ),
+    )
+    video_picture_description_api_url: Optional[str] = Field(
+        default=None,
+        description=(
+            "OpenAI-compatible chat-completions endpoint used to describe video "
+            "frames. When set it overrides video_picture_description_preset."
+        ),
+    )
+    video_picture_description_api_key: Optional[str] = Field(
+        default=None,
+        description="Bearer token sent to video_picture_description_api_url.",
+    )
+    video_picture_description_api_model: Optional[str] = Field(
+        default=None,
+        description=(
+            "Model name sent in the request body to "
+            "video_picture_description_api_url."
+        ),
+    )
+    video_picture_description_prompt: Optional[str] = Field(
+        default=None,
+        description=(
+            "Prompt for frame description. Defaults to docling's generic prompt; "
+            "a slide-focused prompt (e.g. 'Transcribe the visible slide title "
+            "and bullet points.') often works better for meeting recordings."
+        ),
+    )
+    video_picture_description_concurrency: int = Field(
+        default=4,
+        description="Concurrent frame-description requests when using the API backend.",
+    )
+    video_cuts_per_minute: Optional[float] = Field(
+        default=None,
+        description=(
+            "Target scene cuts per minute when video_frame_sampling_mode is "
+            "scene_change. None = docling auto-calibrates."
+        ),
+    )
     video_asr_preset: str = Field(
         default="whisper_turbo",
         description=(
@@ -749,6 +803,54 @@ def _install_api_asr_compression() -> None:
     _ApiAsrModel.transcribe = _transcribe_with_compression
 
 
+def _install_video_picture_description(
+    picture_description_options: Any,
+    enable_remote_services: bool,
+    allow_external_plugins: bool,
+) -> None:
+    """Make VideoPipeline run picture description over the sampled frames.
+
+    Upstream only wires enrichment models (picture description,
+    classification, chart extraction) into the PDF/simple pipelines;
+    VideoPipeline inherits an empty ``enrichment_pipe`` and never populates
+    it, so ``do_picture_description`` would silently do nothing for video
+    inputs. Wrapping ``VideoPipeline.__init__`` appends the picture
+    description model after the pipeline is constructed; the generic
+    ``BasePipeline.execute`` enrichment stage then runs it over every
+    sampled frame. Descriptions are stored in ``PictureMeta.description``,
+    which the markdown serializer renders next to the frame — i.e. inline
+    in the transcript track at the right timestamp. Idempotent.
+    """
+    import docling.pipeline.video_pipeline as video_pipeline_module
+    from docling.models.factories import get_picture_description_factory
+
+    if getattr(
+        video_pipeline_module.VideoPipeline.__init__,
+        "_bf_picture_description",
+        False,
+    ):
+        return
+
+    orig_init = video_pipeline_module.VideoPipeline.__init__
+
+    def _init_with_picture_description(self, pipeline_options):
+        orig_init(self, pipeline_options)
+        factory = get_picture_description_factory(
+            allow_external_plugins=allow_external_plugins
+        )
+        model = factory.create_instance(
+            options=picture_description_options,
+            enabled=True,
+            enable_remote_services=enable_remote_services,
+            artifacts_path=self.artifacts_path,
+            accelerator_options=pipeline_options.accelerator_options,
+        )
+        self.enrichment_pipe.append(model)
+
+    _init_with_picture_description._bf_picture_description = True  # type: ignore[attr-defined]
+    video_pipeline_module.VideoPipeline.__init__ = _init_with_picture_description
+
+
 class DoclingConverterManager:
     def __init__(self, config: DoclingConverterManagerConfig):
         self.config = config
@@ -767,6 +869,42 @@ class DoclingConverterManager:
             _install_video_speaker_labels()
         if config.video_asr_api_url and config.video_asr_api_compress:
             _install_api_asr_compression()
+        if config.video_picture_description_enabled:
+            if config.video_picture_description_api_url:
+                pd_options: Any = PictureDescriptionApiOptions(
+                    url=config.video_picture_description_api_url,
+                    headers=(
+                        {
+                            "Authorization": (
+                                f"Bearer {config.video_picture_description_api_key}"
+                            )
+                        }
+                        if config.video_picture_description_api_key
+                        else {}
+                    ),
+                    params=(
+                        {"model": config.video_picture_description_api_model}
+                        if config.video_picture_description_api_model
+                        else {}
+                    ),
+                    prompt=(
+                        config.video_picture_description_prompt
+                        or "Describe this image in a few sentences."
+                    ),
+                    timeout=120.0,
+                    concurrency=config.video_picture_description_concurrency,
+                )
+                pd_remote = True
+            else:
+                pd_options = PictureDescriptionVlmEngineOptions.from_preset(
+                    config.video_picture_description_preset
+                )
+                pd_remote = False
+            _install_video_picture_description(
+                pd_options,
+                enable_remote_services=pd_remote,
+                allow_external_plugins=config.allow_external_plugins,
+            )
 
         self.ocr_factory = get_ocr_factory(
             allow_external_plugins=self.config.allow_external_plugins
@@ -894,6 +1032,7 @@ class DoclingConverterManager:
                         self.config.video_frame_sampling_mode
                     ),
                     max_sampled_frames=self.config.video_max_sampled_frames,
+                    cuts_per_minute=self.config.video_cuts_per_minute,
                 ),
             )
 
