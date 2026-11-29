@@ -22,11 +22,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from pydantic import AnyUrl
+
 from docling.datamodel.base_models import OutputFormat
 from docling.datamodel.document import ConversionStatus
 from docling.datamodel.service.chunking import BaseChunkerOptions
 from docling_core.types.doc import DoclingDocument, ImageRefMode, PictureItem, TextItem
-from pydantic import AnyUrl
 
 from docling_jobkit.connectors.artifact_paths import ArtifactType
 from docling_jobkit.connectors.target_processor import BaseTargetProcessor
@@ -297,7 +298,11 @@ def _inject_inline_timestamps(document: DoclingDocument) -> int:
     for item, _level in document.iterate_items():
         sources = getattr(item, "source", None) or []
         start = next(
-            (s.start_time for s in sources if getattr(s, "start_time", None) is not None),
+            (
+                s.start_time
+                for s in sources
+                if getattr(s, "start_time", None) is not None
+            ),
             None,
         )
         if start is None:
