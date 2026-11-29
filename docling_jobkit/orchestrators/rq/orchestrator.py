@@ -11,6 +11,7 @@ from typing import Any, Literal, Optional
 
 import msgpack
 import redis
+import redis.asyncio as async_redis
 from pydantic import BaseModel, model_validator
 from rq import Queue
 from rq.exceptions import NoSuchJobError
