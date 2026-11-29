@@ -155,19 +155,24 @@ def _run_docling_task(
                 headers=headers,
             )
 
-        exportable_documents = (
-            ExportableDocument.from_conversion_result(
-                conv_res,
-                source_index=idx,
-                source_uri=(
-                    source_to_public_uri(task.sources[idx])
-                    if idx < len(task.sources)
-                    else str(conv_res.input.file)
-                ),
-                target_document_version=task.target_document_version,
-            )
-            for idx, conv_res in enumerate(conv_results)
-        )
+        def _exportable_documents():
+            for idx, conv_res in enumerate(conv_results):
+                exportable = ExportableDocument.from_conversion_result(
+                    conv_res,
+                    source_index=idx,
+                    source_uri=(
+                        source_to_public_uri(task.sources[idx])
+                        if idx < len(task.sources)
+                        else str(conv_res.input.file)
+                    ),
+                    target_document_version=task.target_document_version,
+                )
+                # Inline timestamps ([mm:ss]) for media transcripts/descriptions
+                # (no-op unless the manager config enables them).
+                conversion_manager.apply_inline_timestamps(exportable.document)
+                yield exportable
+
+        exportable_documents = _exportable_documents()
 
         chunking_options = conversion_manager.parse_chunking_options(
             task.convert_options

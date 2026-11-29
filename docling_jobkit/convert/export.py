@@ -14,6 +14,7 @@ that ``convert.results`` reuses directly.
 
 import json
 import logging
+import re
 import shutil
 import zipfile
 from collections.abc import Callable, Iterable
@@ -24,7 +25,7 @@ from typing import TYPE_CHECKING
 from docling.datamodel.base_models import OutputFormat
 from docling.datamodel.document import ConversionStatus
 from docling.datamodel.service.chunking import BaseChunkerOptions
-from docling_core.types.doc import DoclingDocument, ImageRefMode
+from docling_core.types.doc import DoclingDocument, ImageRefMode, PictureItem, TextItem
 from pydantic import AnyUrl
 
 from docling_jobkit.connectors.artifact_paths import ArtifactType
@@ -267,6 +268,54 @@ def _strip_inlined_image_data(document: DoclingDocument) -> int:
             page.image = None
             stripped += 1
     return stripped
+
+
+def _format_track_timestamp(seconds: float) -> str:
+    """Format a TrackSource start time as [mm:ss], switching to [h:mm:ss] past an hour."""
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"[{hours}:{minutes:02d}:{secs:02d}]"
+    return f"[{minutes:02d}:{secs:02d}]"
+
+
+_INLINE_TIMESTAMP_RE = re.compile(r"^\[\d{1,2}:\d{2}(:\d{2})?\] ")
+
+
+def _inject_inline_timestamps(document: DoclingDocument) -> int:
+    """Prefix transcript texts and frame descriptions with ``[mm:ss]`` times.
+
+    Media documents carry per-item ``TrackSource`` times — whisper segment
+    times for transcript items, frame timestamps for pictures — but the
+    markdown serializer ignores them, so RAG consumers ingest the text with
+    no time reference. Prefix each transcript text (in front of the speaker
+    label) and each described frame with its start time so the timestamps
+    survive RAG chunking inline. Idempotent; returns the number stamped.
+    """
+    stamped = 0
+    for item, _level in document.iterate_items():
+        sources = getattr(item, "source", None) or []
+        start = next(
+            (s.start_time for s in sources if getattr(s, "start_time", None) is not None),
+            None,
+        )
+        if start is None:
+            continue
+        stamp = _format_track_timestamp(start)
+        if isinstance(item, TextItem):
+            text = item.text or ""
+            if text and not _INLINE_TIMESTAMP_RE.match(text):
+                item.text = f"{stamp} {text}"
+                stamped += 1
+        elif isinstance(item, PictureItem):
+            meta = item.meta
+            if meta is not None and meta.description is not None:
+                desc = meta.description.text or ""
+                if desc and not _INLINE_TIMESTAMP_RE.match(desc):
+                    meta.description.text = f"{stamp} {desc}"
+                    stamped += 1
+    return stamped
 
 
 def _materialize_document_exports(
