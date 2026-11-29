@@ -278,6 +278,16 @@ class DoclingConverterManagerConfig(BaseModel):
             "that serve several models. Omitted when empty."
         ),
     )
+    video_asr_api_compress: bool = Field(
+        default=True,
+        description=(
+            "Transcode the extracted audio to Opus/OGG (~14 MB/h vs ~115 MB/h "
+            "for 16 kHz mono WAV) before POSTing it to video_asr_api_url, so "
+            "large meeting recordings fit typical gateway request-size limits. "
+            "Falls back to the raw WAV if the server rejects the compressed "
+            "upload."
+        ),
+    )
     video_asr_preset: str = Field(
         default="whisper_turbo",
         description=(
@@ -639,6 +649,88 @@ def _install_video_speaker_labels() -> None:
     video_pipeline_module.assign_speakers = _assign_speakers_with_labels
 
 
+def _install_api_asr_compression() -> None:
+    """Transcode audio to Opus/OGG before POSTing it to the remote ASR API.
+
+    The video pipeline extracts a 16 kHz mono PCM WAV (~115 MB per hour of
+    recording) and ``_ApiAsrModel`` posts it verbatim — meeting recordings
+    blow past typical gateway request-size limits (observed: a 64 MiB cap
+    rejecting a ~117 MB / ~1 h WAV). Wrapping ``_ApiAsrModel.transcribe``
+    transcodes to Opus/OGG (32 kbps mono, ~14 MB/h) with ffmpeg and posts
+    that instead, falling back to the raw WAV when the server rejects the
+    compressed upload (or when transcoding produces no gain). Idempotent.
+    """
+    import subprocess
+    from pathlib import Path
+
+    from docling.pipeline.asr_transcriber import _ApiAsrModel
+
+    if getattr(_ApiAsrModel.transcribe, "_bf_opus", False):
+        return
+
+    _transcribe_orig = _ApiAsrModel.transcribe
+
+    def _transcode_to_opus(wav_path: Path) -> Path | None:
+        out_path = wav_path.with_suffix(".ogg")
+        try:
+            proc = subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-i", str(wav_path),
+                    "-vn", "-ac", "1", "-ar", "16000",
+                    "-c:a", "libopus", "-b:a", "32k",
+                    str(out_path),
+                ],
+                capture_output=True,
+                timeout=900,
+            )
+        except Exception as exc:
+            _log.warning("Opus transcode failed (%s); posting the WAV as-is.", exc)
+            return None
+        if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
+            _log.warning(
+                "Opus transcode failed (rc=%s): %s; posting the WAV as-is.",
+                proc.returncode,
+                (proc.stderr or b"")[-300:],
+            )
+            return None
+        if out_path.stat().st_size >= wav_path.stat().st_size:
+            # No gain (e.g. already-compressed input): post the original.
+            out_path.unlink(missing_ok=True)
+            return None
+        _log.info(
+            "Transcoded audio for remote ASR: %s (%d bytes) -> %s (%d bytes)",
+            wav_path.name,
+            wav_path.stat().st_size,
+            out_path.name,
+            out_path.stat().st_size,
+        )
+        return out_path
+
+    def _transcribe_with_compression(self, fpath):
+        compressed: Path | None = None
+        try:
+            compressed = _transcode_to_opus(fpath)
+        except Exception as exc:  # never fail the conversion over compression
+            _log.warning("Opus transcode failed (%s); posting the WAV as-is.", exc)
+        if compressed is None:
+            return _transcribe_orig(self, fpath)
+        try:
+            return _transcribe_orig(self, compressed)
+        except Exception as exc:
+            _log.warning(
+                "Remote ASR rejected the compressed audio (%s); "
+                "retrying with the original WAV.",
+                exc,
+            )
+            return _transcribe_orig(self, fpath)
+        finally:
+            compressed.unlink(missing_ok=True)
+
+    _transcribe_with_compression._bf_opus = True  # type: ignore[attr-defined]
+    _ApiAsrModel.transcribe = _transcribe_with_compression
+
+
 class DoclingConverterManager:
     def __init__(self, config: DoclingConverterManagerConfig):
         self.config = config
@@ -655,6 +747,8 @@ class DoclingConverterManager:
                 )
         if config.video_speaker_labels:
             _install_video_speaker_labels()
+        if config.video_asr_api_url and config.video_asr_api_compress:
+            _install_api_asr_compression()
 
         self.ocr_factory = get_ocr_factory(
             allow_external_plugins=self.config.allow_external_plugins
