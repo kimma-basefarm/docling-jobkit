@@ -49,6 +49,7 @@ from docling.datamodel.service.chunking import (
     HierarchicalChunkerOptions,
     HybridChunkerOptions,
 )
+from docling.datamodel.progress import ProgressCallback
 from docling.datamodel.service.options import ConvertDocumentsOptions
 from docling.datamodel.vlm_engine_options import (
     ApiVlmEngineOptions,
@@ -2597,6 +2598,7 @@ class DoclingConverterManager:
         sources: Iterable[Union[Path, str, DocumentStream]],
         options: ConvertDocumentsOptions,
         headers: Optional[dict[str, Any]] = None,
+        progress_callback: Optional[ProgressCallback] = None,
     ) -> Iterable[ConversionResult]:
         # Everything up to and including initialize_pipeline() is converter
         # *setup*: it depends only on the request options and artifacts_path, not
@@ -2620,6 +2622,7 @@ class DoclingConverterManager:
             max_file_size=self.config.max_file_size,
             max_num_pages=self.config.max_num_pages,
             raises_on_error=options.abort_on_error,
+            progress_callback=progress_callback,
         )
 
         return results
