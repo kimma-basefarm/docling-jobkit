@@ -84,6 +84,7 @@ from docling.models.factories import (
 from docling.models.inference_engines.vlm.base import VlmEngineType
 from docling.pipeline.vlm_pipeline import VlmPipeline
 
+from docling_jobkit.convert.export import _inject_inline_timestamps
 from docling_jobkit.datamodel.convert import normalize_page_range
 from docling_jobkit.public_errors import PipelineInitializationError
 
@@ -352,6 +353,15 @@ class DoclingConverterManagerConfig(BaseModel):
     video_picture_description_concurrency: int = Field(
         default=4,
         description="Concurrent frame-description requests when using the API backend.",
+    )
+    video_timestamps: str = Field(
+        default="none",
+        description=(
+            "Inline timestamps for media documents: 'inline' prefixes transcript "
+            "texts and frame descriptions with [mm:ss]/[h:mm:ss] times from the "
+            "TrackSource provenance, so RAG consumers can ask about moments in "
+            "the recording. 'none' disables stamping."
+        ),
     )
     video_cuts_per_minute: Optional[float] = Field(
         default=None,
@@ -931,6 +941,20 @@ class DoclingConverterManager:
 
         # Build kind registries
         self._build_kind_registries()
+
+    def apply_inline_timestamps(self, document: Any) -> None:
+        """Prefix media transcript/description text with [mm:ss] times.
+
+        Only acts when video_timestamps == "inline"; a no-op otherwise (and a
+        no-op for documents without TrackSource provenance, i.e. non-media
+        documents). Called by the RQ worker on each converted document before
+        the result is exported and stored.
+        """
+        if self.config.video_timestamps != "inline" or document is None:
+            return
+        stamped = _inject_inline_timestamps(document)
+        if stamped:
+            _log.info("Stamped %d item(s) with inline timestamps", stamped)
 
     def _create_converter_cache_from_hash(
         self, cache_size: int
