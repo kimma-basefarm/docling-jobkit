@@ -42,6 +42,7 @@ from docling.datamodel.pipeline_options import (
     normalize_pdf_backend,
 )
 from docling.datamodel.pipeline_options_asr_model import ApiAsrOptions
+from docling.utils.video_frame_sampling import VideoFrameSamplingMode
 from docling.datamodel.pipeline_options_vlm_model import ApiVlmOptions, InlineVlmOptions
 from docling.datamodel.service.chunking import (
     ChunkingOptionType,
@@ -287,6 +288,23 @@ class DoclingConverterManagerConfig(BaseModel):
             "Falls back to the raw WAV if the server rejects the compressed "
             "upload."
         ),
+    )
+    video_generate_frame_images: bool = Field(
+        default=True,
+        description=(
+            "Sample representative video frames and embed them as pictures. "
+            "Disable for text-only consumers (e.g. RAG ingestion): skipping "
+            "frame sampling removes a full ffmpeg decode of the video from "
+            "the conversion."
+        ),
+    )
+    video_frame_sampling_mode: str = Field(
+        default="fixed_interval",
+        description="Frame sampling strategy when video_generate_frame_images is on: fixed_interval or scene_change.",
+    )
+    video_max_sampled_frames: int = Field(
+        default=200,
+        description="Maximum number of frames sampled per video when video_generate_frame_images is on.",
     )
     video_asr_preset: str = Field(
         default="whisper_turbo",
@@ -871,6 +889,11 @@ class DoclingConverterManager:
                         or bool(self.config.video_asr_api_url)
                     ),
                     asr_options=video_asr_options,
+                    generate_frame_images=self.config.video_generate_frame_images,
+                    frame_sampling_mode=VideoFrameSamplingMode(
+                        self.config.video_frame_sampling_mode
+                    ),
+                    max_sampled_frames=self.config.video_max_sampled_frames,
                 ),
             )
 
