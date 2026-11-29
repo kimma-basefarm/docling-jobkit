@@ -25,6 +25,7 @@ from docling.datamodel.base_models import OutputFormat
 from docling.datamodel.document import ConversionStatus
 from docling.datamodel.service.chunking import BaseChunkerOptions
 from docling_core.types.doc import DoclingDocument, ImageRefMode
+from pydantic import AnyUrl
 
 from docling_jobkit.connectors.artifact_paths import ArtifactType
 from docling_jobkit.connectors.target_processor import BaseTargetProcessor
@@ -230,6 +231,44 @@ def write_chunks_jsonl(
     return n
 
 
+def _strip_inlined_image_data(document: DoclingDocument) -> int:
+    """Remove inlined (``data:`` URI) image payloads from pictures and pages.
+
+    Video frames (and PDF page/picture images) are attached as
+    ``ImageRef.from_pil(...)`` refs, whose URI is the full base64 PNG of the
+    image. ``ImageRefMode.PLACEHOLDER`` exports serialize the document as-is
+    (docling-core ``_make_copy_with_refmode`` returns ``self``), so the base64
+    of every frame lands in ``json_content`` — hundreds of MB for a meeting
+    recording. That JSON is stored in Redis as the task result (memory spike,
+    OOM kills) and returned to the client.
+
+    PLACEHOLDER means "no image data in the output": drop the refs entirely.
+    Only safe/beneficial for every format exported in that mode (markdown and
+    HTML render the placeholder string and never read the URI; text has no
+    images). Mutates the document in place; returns the number of refs stripped.
+    """
+    stripped = 0
+    for picture in document.pictures:
+        image = picture.image
+        if (
+            image is not None
+            and isinstance(image.uri, AnyUrl)
+            and image.uri.scheme == "data"
+        ):
+            picture.image = None
+            stripped += 1
+    for page in document.pages.values():
+        image = page.image
+        if (
+            image is not None
+            and isinstance(image.uri, AnyUrl)
+            and image.uri.scheme == "data"
+        ):
+            page.image = None
+            stripped += 1
+    return stripped
+
+
 def _materialize_document_exports(
     exportable_document: ExportableDocument,
     output_dir: Path,
@@ -261,6 +300,16 @@ def _materialize_document_exports(
     artifacts_dir = Path("artifacts")
     generated: list[_ExportedArtifactFile] = []
     doc_filename = exportable_document.file.stem
+
+    if image_export_mode == ImageRefMode.PLACEHOLDER:
+        stripped = _strip_inlined_image_data(exportable_document.document)
+        if stripped:
+            _log.info(
+                "Stripped %d inlined data-URI image(s) from %s "
+                "(image_export_mode=placeholder exports must not carry image data)",
+                stripped,
+                doc_filename,
+            )
 
     if export_json:
         fname = output_dir / f"{doc_filename}.json"
