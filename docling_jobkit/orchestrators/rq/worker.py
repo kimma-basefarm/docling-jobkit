@@ -3,6 +3,7 @@ import logging
 import shutil
 import tempfile
 import threading
+import time
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, ContextManager, Optional, Union
@@ -12,6 +13,10 @@ import redis as sync_redis
 from rq import SimpleWorker, get_current_job
 
 from docling.datamodel.base_models import DocumentStream
+from docling.datamodel.progress import (
+    ConversionProgressEvent,
+    ConversionProgressKind,
+)
 from docling.datamodel.service.sources import FileSource, S3Coordinates
 from docling.datamodel.service.tasks import TaskType
 
@@ -60,6 +65,93 @@ _FailureHook = Callable[[Task, Exception, list[dict[str, str]]], None]
 
 def _null_phase_cm(_: str) -> ContextManager[Any]:
     return nullcontext()
+
+
+def _source_label(source: Any) -> str:
+    """A human-readable label for a task source (filename, name or kind)."""
+    for attr in ("filename", "name", "url"):
+        value = getattr(source, attr, None)
+        if value:
+            return str(value)
+    return type(source).__name__
+
+
+class _ProgressLogger:
+    """Rate-limited INFO progress logging for one conversion task.
+
+    Wired as a docling ``progress_callback``: document start/finish and
+    pipeline phase changes are logged immediately, page and enrichment
+    progress at most every ``_LOG_INTERVAL`` seconds so a 1000-page OCR job
+    does not flood the log. Never raises — progress logging must not be able
+    to fail a conversion.
+    """
+
+    _LOG_INTERVAL = 30.0
+
+    def __init__(self, task_id: str):
+        self._task_id = task_id
+        self._last_logged = 0.0
+
+    def _emit(self, message: str) -> None:
+        _log.info(f"Task {self._task_id}: {message}")
+
+    def __call__(self, event: ConversionProgressEvent) -> None:
+        try:
+            self._handle(event)
+        except Exception:  # pragma: no cover — defensive; never fail a job
+            _log.debug("Progress logging failed for task %s", self._task_id, exc_info=True)
+
+    def _handle(self, event: ConversionProgressEvent) -> None:
+        name = getattr(event, "document_name", "?")
+        if event.kind == ConversionProgressKind.DOCUMENT_STARTED:
+            self._emit(f"converting '{name}' ({event.document_index})")
+            self._last_logged = time.monotonic()
+            return
+        if event.kind == ConversionProgressKind.DOCUMENT_COMPLETED:
+            self._emit(
+                f"finished '{name}' with status {event.status.value}"
+            )
+            self._last_logged = time.monotonic()
+            return
+        if event.kind == ConversionProgressKind.PHASE_STARTED:
+            self._emit(f"'{name}' phase: {event.phase.value}")
+            self._last_logged = time.monotonic()
+            return
+        now = time.monotonic()
+        if now - self._last_logged < self._LOG_INTERVAL:
+            return
+        self._last_logged = now
+        if event.kind == ConversionProgressKind.PAGE_COMPLETED:
+            self._emit(
+                f"'{name}' pages {event.completed_pages}/{event.total_pages} done"
+            )
+        elif event.kind == ConversionProgressKind.ENRICHMENT_PROGRESS:
+            self._emit(
+                f"'{name}' {event.label}: "
+                f"{event.completed_items}/{event.total_items} items"
+            )
+
+
+def _start_still_working_logger(task_id: str, interval: float = 60.0) -> threading.Event:
+    """Log a periodic "still processing" line for the whole task lifetime.
+
+    Progress events only fire on pipeline milestones; long silent stretches
+    (remote transcription, big downloads, model loads) would otherwise look
+    like a hung worker. Returns the stop event — set it when the task ends.
+    """
+    stop = threading.Event()
+    started = time.monotonic()
+
+    def _loop() -> None:
+        while not stop.wait(interval):
+            elapsed = int(time.monotonic() - started)
+            _log.info(f"Task {task_id}: still processing (elapsed {elapsed}s)")
+
+    thread = threading.Thread(
+        target=_loop, name=f"still-working-{task_id[:8]}", daemon=True
+    )
+    thread.start()
+    return stop
 
 
 def _prepare_convert_sources(
@@ -127,6 +219,11 @@ def _run_docling_task(
     result_key: Optional[str] = None
 
     callback_invoker = CallbackInvoker() if task.callbacks else None
+    source_labels = [_source_label(src) for src in task.sources]
+    _log.info(
+        f"Task {task_id}: processing {len(task.sources)} source(s): {source_labels}"
+    )
+    still_working_stop = _start_still_working_logger(task_id)
 
     try:
         with phase_cm("notify.task_started"):
@@ -141,6 +238,7 @@ def _run_docling_task(
         if not conversion_manager:
             raise RuntimeError("No converter")
 
+        _log.info(f"Task {task_id}: fetching source(s)")
         with phase_cm("prepare_sources"):
             convert_sources, headers, source_info = _prepare_convert_sources(
                 task,
@@ -159,11 +257,16 @@ def _run_docling_task(
         if not task.convert_options:
             raise RuntimeError("No conversion options")
 
+        _log.info(
+            f"Task {task_id}: converting {len(convert_sources)} document(s)"
+        )
+        progress_logger = _ProgressLogger(task_id)
         with phase_cm("convert_documents"):
             conv_results = conversion_manager.convert_documents(
                 sources=convert_sources,
                 options=task.convert_options,
                 headers=headers,
+                progress_callback=progress_logger,
             )
 
         def _exportable_documents():
@@ -190,6 +293,7 @@ def _run_docling_task(
         )
         chunker_manager = DocumentChunkerManager()
         processed_results: DoclingTaskResult
+        _log.info(f"Task {task_id}: processing results")
         with phase_cm("process_results"):
             if task.task_type == TaskType.CONVERT:
                 with phase_cm("process_export_results"):
@@ -220,11 +324,16 @@ def _run_docling_task(
             else:
                 raise RuntimeError(f"Unsupported task type: {task.task_type}")
 
+        _log.info(f"Task {task_id}: storing result")
         with phase_cm("serialize_and_store"):
             safe_data = make_msgpack_safe(processed_results.model_dump())
             packed = msgpack.packb(safe_data, use_bin_type=True)
             result_key = f"{orchestrator_config.results_prefix}:{task_id}"
             conn.setex(result_key, orchestrator_config.results_ttl, packed)
+            _log.info(
+                f"Task {task_id}: result stored ({len(packed)} bytes, "
+                f"ttl {orchestrator_config.results_ttl}s)"
+            )
             if on_result_stored:
                 on_result_stored(result_key, len(packed))
 
@@ -258,6 +367,8 @@ def _run_docling_task(
             )
         raise
     finally:
+        if still_working_stop is not None:
+            still_working_stop.set()
         with phase_cm("cleanup"):
             _delete_staged_sources(orchestrator_config, task)
             if workdir.exists():
