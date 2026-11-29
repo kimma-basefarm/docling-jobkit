@@ -22,6 +22,8 @@ from docling.datamodel.service.sources import (
 from docling.utils.profiling import ProfilingItem
 from docling_core.types.doc.document import DoclingDocument
 
+from docling_jobkit.connectors.staging import StagedS3FileSource
+
 
 def project_document_dict(
     document: DoclingDocument, target_version: Optional[str]
@@ -68,6 +70,8 @@ def source_to_public_uri(source: object) -> str | None:
         if key_prefix:
             return f"s3://{source.bucket}/{key_prefix}"
         return f"s3://{source.bucket}"
+    if isinstance(source, StagedS3FileSource):
+        return f"s3://{source.bucket}/{source.key}"
     if isinstance(source, AzureBlobCoordinates):
         blob_prefix = source.blob_prefix.lstrip("/")
         if blob_prefix:

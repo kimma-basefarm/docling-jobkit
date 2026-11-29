@@ -17,7 +17,7 @@ from docling.backend.docling_parse_backend import (
 )
 from docling.backend.pdf_backend import PdfDocumentBackend
 from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
-from docling.datamodel import vlm_model_specs
+from docling.datamodel import asr_model_specs, vlm_model_specs
 from docling.datamodel.backend_options import EpubBackendOptions, HTMLBackendOptions
 from docling.datamodel.base_models import DocumentStream, InputFormat
 from docling.datamodel.chart_extraction_options import ChartExtractionVlmEngineOptions
@@ -27,6 +27,7 @@ from docling.datamodel.picture_classification_options import (
 )
 from docling.datamodel.pipeline_options import (
     CodeFormulaVlmOptions,
+    VideoPipelineOptions,
     OcrOptions,
     PdfBackend,
     PdfPipelineOptions,
@@ -40,6 +41,8 @@ from docling.datamodel.pipeline_options import (
     VlmPipelineOptions,
     normalize_pdf_backend,
 )
+from docling.datamodel.pipeline_options_asr_model import ApiAsrOptions
+from docling.utils.video_frame_sampling import VideoFrameSamplingMode
 from docling.datamodel.pipeline_options_vlm_model import ApiVlmOptions, InlineVlmOptions
 from docling.datamodel.service.chunking import (
     ChunkingOptionType,
@@ -67,6 +70,7 @@ from docling.document_converter import (
     OdtFormatOption,
     PdfFormatOption,
     PowerpointFormatOption,
+    VideoFormatOption,
     WordFormatOption,
 )
 from docling.models.factories import (
@@ -80,6 +84,7 @@ from docling.models.factories import (
 from docling.models.inference_engines.vlm.base import VlmEngineType
 from docling.pipeline.vlm_pipeline import VlmPipeline
 
+from docling_jobkit.convert.export import _inject_inline_timestamps
 from docling_jobkit.datamodel.convert import normalize_page_range
 from docling_jobkit.public_errors import PipelineInitializationError
 
@@ -238,6 +243,139 @@ class DoclingConverterManagerConfig(BaseModel):
         description=(
             "List of pipelines a request may use. None means all supported "
             "pipelines are allowed. Must include default_pipeline."
+        ),
+    )
+
+    # === Media (video) transcription control ===
+    # Enforced server-side: the convert API has no media/ASR fields, so requests
+    # can neither see nor override these. Transcription backend: video_asr_api_url
+    # (remote OpenAI-compatible /audio/transcriptions endpoint, takes precedence)
+    # or video_asr_preset (inline preset from docling.datamodel.asr_model_specs).
+    video_enable_diarization: bool = Field(
+        default=False,
+        description="Force speaker diarization on the video pipeline.",
+    )
+    video_speaker_labels: bool = Field(
+        default=True,
+        description=(
+            "Prefix video transcript text with the speaker label assigned by "
+            "diarization, so the labels reach markdown/RAG consumers."
+        ),
+    )
+    video_asr_api_url: Optional[str] = Field(
+        default=None,
+        description=(
+            "OpenAI-compatible /audio/transcriptions endpoint used to transcribe "
+            "video audio. When set it overrides video_asr_preset."
+        ),
+    )
+    video_asr_api_key: Optional[str] = Field(
+        default=None,
+        description="Bearer token sent to video_asr_api_url.",
+    )
+    video_asr_api_model: Optional[str] = Field(
+        default=None,
+        description=(
+            "Value of the `model` form field for video_asr_api_url, for servers "
+            "that serve several models. Omitted when empty."
+        ),
+    )
+    video_asr_api_compress: bool = Field(
+        default=True,
+        description=(
+            "Transcode the extracted audio to Opus/OGG (~14 MB/h vs ~115 MB/h "
+            "for 16 kHz mono WAV) before POSTing it to video_asr_api_url, so "
+            "large meeting recordings fit typical gateway request-size limits. "
+            "Falls back to the raw WAV if the server rejects the compressed "
+            "upload."
+        ),
+    )
+    video_generate_frame_images: bool = Field(
+        default=True,
+        description=(
+            "Sample representative video frames and embed them as pictures. "
+            "Disable for text-only consumers (e.g. RAG ingestion): skipping "
+            "frame sampling removes a full ffmpeg decode of the video from "
+            "the conversion."
+        ),
+    )
+    video_frame_sampling_mode: str = Field(
+        default="fixed_interval",
+        description="Frame sampling strategy when video_generate_frame_images is on: fixed_interval or scene_change.",
+    )
+    video_max_sampled_frames: int = Field(
+        default=200,
+        description="Maximum number of frames sampled per video when video_generate_frame_images is on.",
+    )
+    video_picture_description_enabled: bool = Field(
+        default=False,
+        description=(
+            "Run picture description (a VLM) over the sampled video frames and "
+            "attach the descriptions to the document, so what was shown on "
+            "screen becomes searchable text. Requires frames to be sampled "
+            "(video_generate_frame_images=true)."
+        ),
+    )
+    video_picture_description_preset: str = Field(
+        default="smolvlm",
+        description=(
+            "Inline VLM preset for video picture description when "
+            "video_picture_description_api_url is not set (docling preset id, "
+            "e.g. smolvlm)."
+        ),
+    )
+    video_picture_description_api_url: Optional[str] = Field(
+        default=None,
+        description=(
+            "OpenAI-compatible chat-completions endpoint used to describe video "
+            "frames. When set it overrides video_picture_description_preset."
+        ),
+    )
+    video_picture_description_api_key: Optional[str] = Field(
+        default=None,
+        description="Bearer token sent to video_picture_description_api_url.",
+    )
+    video_picture_description_api_model: Optional[str] = Field(
+        default=None,
+        description=(
+            "Model name sent in the request body to "
+            "video_picture_description_api_url."
+        ),
+    )
+    video_picture_description_prompt: Optional[str] = Field(
+        default=None,
+        description=(
+            "Prompt for frame description. Defaults to docling's generic prompt; "
+            "a slide-focused prompt (e.g. 'Transcribe the visible slide title "
+            "and bullet points.') often works better for meeting recordings."
+        ),
+    )
+    video_picture_description_concurrency: int = Field(
+        default=4,
+        description="Concurrent frame-description requests when using the API backend.",
+    )
+    video_timestamps: str = Field(
+        default="none",
+        description=(
+            "Inline timestamps for media documents: 'inline' prefixes transcript "
+            "texts and frame descriptions with [mm:ss]/[h:mm:ss] times from the "
+            "TrackSource provenance, so RAG consumers can ask about moments in "
+            "the recording. 'none' disables stamping."
+        ),
+    )
+    video_cuts_per_minute: Optional[float] = Field(
+        default=None,
+        description=(
+            "Target scene cuts per minute when video_frame_sampling_mode is "
+            "scene_change. None = docling auto-calibrates."
+        ),
+    )
+    video_asr_preset: str = Field(
+        default="whisper_turbo",
+        description=(
+            "Inline ASR preset (name of an attribute of "
+            "docling.datamodel.asr_model_specs, e.g. whisper_turbo, whisper_large) "
+            "used when video_asr_api_url is not set."
         ),
     )
 
@@ -565,9 +703,218 @@ def _to_list_of_strings(input_value: Union[str, list[str]]) -> list[str]:
         raise ValueError("Invalid input: must be a string or a list of strings.")
 
 
+def _install_video_speaker_labels() -> None:
+    """Inline diarization speaker labels into the video transcript text.
+
+    Upstream attaches the speaker to ``TrackSource.voice`` only; neither the
+    markdown serializer (docling-core) nor Open WebUI's ``md_content``-based RAG
+    ingestion render it, so the labels would be computed and thrown away.
+    Wrapping ``docling.pipeline.video_pipeline.assign_speakers`` prefixes each
+    transcript item with ``[SPEAKER_NN] `` in every output format. No-op when
+    diarization is off (transcript items carry no speaker). Idempotent.
+    """
+    import docling.pipeline.video_pipeline as video_pipeline_module
+    from docling.utils.speaker_diarization import assign_speakers
+
+    if getattr(video_pipeline_module.assign_speakers, "_bf_speaker_labels", False):
+        return
+
+    def _assign_speakers_with_labels(transcript_items, diarization):
+        items = assign_speakers(transcript_items, diarization)
+        for item in items:
+            speaker = getattr(item, "speaker", None)
+            if speaker and item.text and not item.text.startswith(f"[{speaker}]"):
+                item.text = f"[{speaker}] {item.text}"
+        return items
+
+    _assign_speakers_with_labels._bf_speaker_labels = True  # type: ignore[attr-defined]
+    video_pipeline_module.assign_speakers = _assign_speakers_with_labels
+
+
+def _install_api_asr_compression() -> None:
+    """Transcode audio to Opus/OGG before POSTing it to the remote ASR API.
+
+    The video pipeline extracts a 16 kHz mono PCM WAV (~115 MB per hour of
+    recording) and ``_ApiAsrModel`` posts it verbatim — meeting recordings
+    blow past typical gateway request-size limits (observed: a 64 MiB cap
+    rejecting a ~117 MB / ~1 h WAV). Wrapping ``_ApiAsrModel.transcribe``
+    transcodes to Opus/OGG (32 kbps mono, ~14 MB/h) with ffmpeg and posts
+    that instead, falling back to the raw WAV when the server rejects the
+    compressed upload (or when transcoding produces no gain). Idempotent.
+    """
+    import subprocess
+    from pathlib import Path
+
+    from docling.pipeline.asr_transcriber import _ApiAsrModel
+
+    if getattr(_ApiAsrModel.transcribe, "_bf_opus", False):
+        return
+
+    _transcribe_orig = _ApiAsrModel.transcribe
+
+    def _transcode_to_opus(wav_path: Path) -> Path | None:
+        out_path = wav_path.with_suffix(".ogg")
+        try:
+            proc = subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-i", str(wav_path),
+                    "-vn", "-ac", "1", "-ar", "16000",
+                    "-c:a", "libopus", "-b:a", "32k",
+                    str(out_path),
+                ],
+                capture_output=True,
+                timeout=900,
+            )
+        except Exception as exc:
+            _log.warning("Opus transcode failed (%s); posting the WAV as-is.", exc)
+            return None
+        if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
+            _log.warning(
+                "Opus transcode failed (rc=%s): %s; posting the WAV as-is.",
+                proc.returncode,
+                (proc.stderr or b"")[-300:],
+            )
+            return None
+        if out_path.stat().st_size >= wav_path.stat().st_size:
+            # No gain (e.g. already-compressed input): post the original.
+            out_path.unlink(missing_ok=True)
+            return None
+        _log.info(
+            "Transcoded audio for remote ASR: %s (%d bytes) -> %s (%d bytes)",
+            wav_path.name,
+            wav_path.stat().st_size,
+            out_path.name,
+            out_path.stat().st_size,
+        )
+        return out_path
+
+    def _transcribe_with_compression(self, fpath):
+        compressed: Path | None = None
+        try:
+            compressed = _transcode_to_opus(fpath)
+        except Exception as exc:  # never fail the conversion over compression
+            _log.warning("Opus transcode failed (%s); posting the WAV as-is.", exc)
+        if compressed is None:
+            return _transcribe_orig(self, fpath)
+        try:
+            return _transcribe_orig(self, compressed)
+        except Exception as exc:
+            _log.warning(
+                "Remote ASR rejected the compressed audio (%s); "
+                "retrying with the original WAV.",
+                exc,
+            )
+            return _transcribe_orig(self, fpath)
+        finally:
+            compressed.unlink(missing_ok=True)
+
+    _transcribe_with_compression._bf_opus = True  # type: ignore[attr-defined]
+    _ApiAsrModel.transcribe = _transcribe_with_compression
+
+
+def _install_video_picture_description(
+    picture_description_options: Any,
+    enable_remote_services: bool,
+    allow_external_plugins: bool,
+) -> None:
+    """Make VideoPipeline run picture description over the sampled frames.
+
+    Upstream only wires enrichment models (picture description,
+    classification, chart extraction) into the PDF/simple pipelines;
+    VideoPipeline inherits an empty ``enrichment_pipe`` and never populates
+    it, so ``do_picture_description`` would silently do nothing for video
+    inputs. Wrapping ``VideoPipeline.__init__`` appends the picture
+    description model after the pipeline is constructed; the generic
+    ``BasePipeline.execute`` enrichment stage then runs it over every
+    sampled frame. Descriptions are stored in ``PictureMeta.description``,
+    which the markdown serializer renders next to the frame — i.e. inline
+    in the transcript track at the right timestamp. Idempotent.
+    """
+    import docling.pipeline.video_pipeline as video_pipeline_module
+    from docling.models.factories import get_picture_description_factory
+
+    if getattr(
+        video_pipeline_module.VideoPipeline.__init__,
+        "_bf_picture_description",
+        False,
+    ):
+        return
+
+    orig_init = video_pipeline_module.VideoPipeline.__init__
+
+    def _init_with_picture_description(self, pipeline_options):
+        orig_init(self, pipeline_options)
+        factory = get_picture_description_factory(
+            allow_external_plugins=allow_external_plugins
+        )
+        model = factory.create_instance(
+            options=picture_description_options,
+            enabled=True,
+            enable_remote_services=enable_remote_services,
+            artifacts_path=self.artifacts_path,
+            accelerator_options=pipeline_options.accelerator_options,
+        )
+        self.enrichment_pipe.append(model)
+
+    _init_with_picture_description._bf_picture_description = True  # type: ignore[attr-defined]
+    video_pipeline_module.VideoPipeline.__init__ = _init_with_picture_description
+
+
 class DoclingConverterManager:
     def __init__(self, config: DoclingConverterManagerConfig):
         self.config = config
+
+        # Fail fast on a misconfigured video ASR preset (instead of failing on
+        # the first video conversion), and install the speaker-label wrapper.
+        if not config.video_asr_api_url:
+            preset_name = config.video_asr_preset.strip().upper()
+            if not hasattr(asr_model_specs, preset_name):
+                raise ValueError(
+                    f"Unknown video_asr_preset '{config.video_asr_preset}': must be "
+                    "an attribute of docling.datamodel.asr_model_specs "
+                    "(e.g. WHISPER_TURBO, WHISPER_LARGE)."
+                )
+        if config.video_speaker_labels:
+            _install_video_speaker_labels()
+        if config.video_asr_api_url and config.video_asr_api_compress:
+            _install_api_asr_compression()
+        if config.video_picture_description_enabled:
+            if config.video_picture_description_api_url:
+                pd_options: Any = PictureDescriptionApiOptions(
+                    url=config.video_picture_description_api_url,
+                    headers=(
+                        {
+                            "Authorization": (
+                                f"Bearer {config.video_picture_description_api_key}"
+                            )
+                        }
+                        if config.video_picture_description_api_key
+                        else {}
+                    ),
+                    params=(
+                        {"model": config.video_picture_description_api_model}
+                        if config.video_picture_description_api_model
+                        else {}
+                    ),
+                    prompt=(
+                        config.video_picture_description_prompt
+                        or "Describe this image in a few sentences."
+                    ),
+                    timeout=120.0,
+                    concurrency=config.video_picture_description_concurrency,
+                )
+                pd_remote = True
+            else:
+                pd_options = PictureDescriptionVlmEngineOptions.from_preset(
+                    config.video_picture_description_preset
+                )
+                pd_remote = False
+            _install_video_picture_description(
+                pd_options,
+                enable_remote_services=pd_remote,
+                allow_external_plugins=config.allow_external_plugins,
+            )
 
         self.ocr_factory = get_ocr_factory(
             allow_external_plugins=self.config.allow_external_plugins
@@ -594,6 +941,20 @@ class DoclingConverterManager:
 
         # Build kind registries
         self._build_kind_registries()
+
+    def apply_inline_timestamps(self, document: Any) -> None:
+        """Prefix media transcript/description text with [mm:ss] times.
+
+        Only acts when video_timestamps == "inline"; a no-op otherwise (and a
+        no-op for documents without TrackSource provenance, i.e. non-media
+        documents). Called by the RQ worker on each converted document before
+        the result is exported and stored.
+        """
+        if self.config.video_timestamps != "inline" or document is None:
+            return
+        stamped = _inject_inline_timestamps(document)
+        if stamped:
+            _log.info("Stamped %d item(s) with inline timestamps", stamped)
 
     def _create_converter_cache_from_hash(
         self, cache_size: int
@@ -654,6 +1015,48 @@ class DoclingConverterManager:
                 backend_options=EpubBackendOptions(
                     fetch_images=include_images,
                     enable_local_fetch=include_images,
+                ),
+            )
+
+            # Media (video) transcription options — enforced server-side. The
+            # convert API has no media/ASR fields, so requests can neither see
+            # nor override these; everything comes from
+            # DoclingConverterManagerConfig (docling-serve settings / env).
+            if self.config.video_asr_api_url:
+                # Remote OpenAI-compatible transcription (e.g. a shared
+                # Whisper-Large-V3 service). API-based ASR models are gated on
+                # enable_remote_services; this endpoint is admin-configured via
+                # settings, so allow it for the video pipeline even when the
+                # serve-level flag (which guards client-requested remote
+                # models) is off.
+                video_asr_options: Any = ApiAsrOptions(
+                    url=self.config.video_asr_api_url,
+                    headers=(
+                        {"Authorization": f"Bearer {self.config.video_asr_api_key}"}
+                        if self.config.video_asr_api_key
+                        else {}
+                    ),
+                    model=self.config.video_asr_api_model,
+                    timeout=1800.0,  # long meetings on a busy server
+                )
+            else:
+                video_asr_options = getattr(
+                    asr_model_specs, self.config.video_asr_preset.strip().upper()
+                )
+            format_options[InputFormat.VIDEO] = VideoFormatOption(
+                pipeline_options=VideoPipelineOptions(
+                    enable_diarization=self.config.video_enable_diarization,
+                    enable_remote_services=(
+                        self.config.enable_remote_services
+                        or bool(self.config.video_asr_api_url)
+                    ),
+                    asr_options=video_asr_options,
+                    generate_frame_images=self.config.video_generate_frame_images,
+                    frame_sampling_mode=VideoFrameSamplingMode(
+                        self.config.video_frame_sampling_mode
+                    ),
+                    max_sampled_frames=self.config.video_max_sampled_frames,
+                    cuts_per_minute=self.config.video_cuts_per_minute,
                 ),
             )
 

@@ -36,6 +36,7 @@ from docling_jobkit.convert.export import (
     _materialize_document_exports,
     _processor_requires_chunks,
     _release_exportable_document_references,
+    _strip_inlined_image_data,
     _upload_materialized_artifacts,
     stream_chunks_for_document,
     write_chunks_jsonl,
@@ -266,6 +267,11 @@ def _export_document_as_content(
         new_doc = exportable_document.document._make_copy_with_refmode(
             artifacts_dir, image_mode, page_no=None, reference_path=artifacts_dir
         )
+        if image_mode == ImageRefMode.PLACEHOLDER:
+            # Video frames / PDF pictures carry full base64 data-URI images;
+            # placeholder exports must not inline them into json_content
+            # (result is stored in Redis and returned to the client).
+            _strip_inlined_image_data(new_doc)
 
         # Create the different formats
         if export_json:

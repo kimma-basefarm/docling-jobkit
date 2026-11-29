@@ -14,6 +14,7 @@ that ``convert.results`` reuses directly.
 
 import json
 import logging
+import re
 import shutil
 import zipfile
 from collections.abc import Callable, Iterable
@@ -24,7 +25,8 @@ from typing import TYPE_CHECKING
 from docling.datamodel.base_models import OutputFormat
 from docling.datamodel.document import ConversionStatus
 from docling.datamodel.service.chunking import BaseChunkerOptions
-from docling_core.types.doc import DoclingDocument, ImageRefMode
+from docling_core.types.doc import DoclingDocument, ImageRefMode, PictureItem, TextItem
+from pydantic import AnyUrl
 
 from docling_jobkit.connectors.artifact_paths import ArtifactType
 from docling_jobkit.connectors.target_processor import BaseTargetProcessor
@@ -230,6 +232,92 @@ def write_chunks_jsonl(
     return n
 
 
+def _strip_inlined_image_data(document: DoclingDocument) -> int:
+    """Remove inlined (``data:`` URI) image payloads from pictures and pages.
+
+    Video frames (and PDF page/picture images) are attached as
+    ``ImageRef.from_pil(...)`` refs, whose URI is the full base64 PNG of the
+    image. ``ImageRefMode.PLACEHOLDER`` exports serialize the document as-is
+    (docling-core ``_make_copy_with_refmode`` returns ``self``), so the base64
+    of every frame lands in ``json_content`` — hundreds of MB for a meeting
+    recording. That JSON is stored in Redis as the task result (memory spike,
+    OOM kills) and returned to the client.
+
+    PLACEHOLDER means "no image data in the output": drop the refs entirely.
+    Only safe/beneficial for every format exported in that mode (markdown and
+    HTML render the placeholder string and never read the URI; text has no
+    images). Mutates the document in place; returns the number of refs stripped.
+    """
+    stripped = 0
+    for picture in document.pictures:
+        image = picture.image
+        if (
+            image is not None
+            and isinstance(image.uri, AnyUrl)
+            and image.uri.scheme == "data"
+        ):
+            picture.image = None
+            stripped += 1
+    for page in document.pages.values():
+        image = page.image
+        if (
+            image is not None
+            and isinstance(image.uri, AnyUrl)
+            and image.uri.scheme == "data"
+        ):
+            page.image = None
+            stripped += 1
+    return stripped
+
+
+def _format_track_timestamp(seconds: float) -> str:
+    """Format a TrackSource start time as [mm:ss], switching to [h:mm:ss] past an hour."""
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"[{hours}:{minutes:02d}:{secs:02d}]"
+    return f"[{minutes:02d}:{secs:02d}]"
+
+
+_INLINE_TIMESTAMP_RE = re.compile(r"^\[\d{1,2}:\d{2}(:\d{2})?\] ")
+
+
+def _inject_inline_timestamps(document: DoclingDocument) -> int:
+    """Prefix transcript texts and frame descriptions with ``[mm:ss]`` times.
+
+    Media documents carry per-item ``TrackSource`` times — whisper segment
+    times for transcript items, frame timestamps for pictures — but the
+    markdown serializer ignores them, so RAG consumers ingest the text with
+    no time reference. Prefix each transcript text (in front of the speaker
+    label) and each described frame with its start time so the timestamps
+    survive RAG chunking inline. Idempotent; returns the number stamped.
+    """
+    stamped = 0
+    for item, _level in document.iterate_items():
+        sources = getattr(item, "source", None) or []
+        start = next(
+            (s.start_time for s in sources if getattr(s, "start_time", None) is not None),
+            None,
+        )
+        if start is None:
+            continue
+        stamp = _format_track_timestamp(start)
+        if isinstance(item, TextItem):
+            text = item.text or ""
+            if text and not _INLINE_TIMESTAMP_RE.match(text):
+                item.text = f"{stamp} {text}"
+                stamped += 1
+        elif isinstance(item, PictureItem):
+            meta = item.meta
+            if meta is not None and meta.description is not None:
+                desc = meta.description.text or ""
+                if desc and not _INLINE_TIMESTAMP_RE.match(desc):
+                    meta.description.text = f"{stamp} {desc}"
+                    stamped += 1
+    return stamped
+
+
 def _materialize_document_exports(
     exportable_document: ExportableDocument,
     output_dir: Path,
@@ -261,6 +349,16 @@ def _materialize_document_exports(
     artifacts_dir = Path("artifacts")
     generated: list[_ExportedArtifactFile] = []
     doc_filename = exportable_document.file.stem
+
+    if image_export_mode == ImageRefMode.PLACEHOLDER:
+        stripped = _strip_inlined_image_data(exportable_document.document)
+        if stripped:
+            _log.info(
+                "Stripped %d inlined data-URI image(s) from %s "
+                "(image_export_mode=placeholder exports must not carry image data)",
+                stripped,
+                doc_filename,
+            )
 
     if export_json:
         fname = output_dir / f"{doc_filename}.json"

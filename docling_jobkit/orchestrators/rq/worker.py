@@ -12,9 +12,14 @@ import redis as sync_redis
 from rq import SimpleWorker, get_current_job
 
 from docling.datamodel.base_models import DocumentStream
-from docling.datamodel.service.sources import FileSource
+from docling.datamodel.service.sources import FileSource, S3Coordinates
 from docling.datamodel.service.tasks import TaskType
 
+from docling_jobkit.connectors.staging import (
+    StagedS3FileSource,
+    delete_staged_sources,
+    get_staging_client,
+)
 from docling_jobkit.convert.chunking import (
     DocumentChunkerManager,
     process_chunkable_results,
@@ -63,6 +68,7 @@ def _prepare_convert_sources(
     max_file_size: int | None = None,
     allow_external_plugins: bool = False,
     on_source_prepared: Optional[_SourcePreparedHook] = None,
+    staging_coords: Optional[S3Coordinates] = None,
 ) -> tuple[
     list[Union[str, DocumentStream]],
     Optional[dict[str, Any]],
@@ -72,6 +78,9 @@ def _prepare_convert_sources(
         task,
         max_file_size=max_file_size,
         allow_external_plugins=allow_external_plugins,
+        source_processor_kwargs=(
+            {"staging_coords": staging_coords} if staging_coords is not None else None
+        ),
     )
     source_info: list[dict[str, str]] = []
 
@@ -138,6 +147,7 @@ def _run_docling_task(
                 max_file_size=conversion_manager.config.max_file_size,
                 allow_external_plugins=orchestrator_config.allow_external_plugins,
                 on_source_prepared=on_source_prepared,
+                staging_coords=orchestrator_config.staging_s3_coords,
             )
             if on_sources_prepared:
                 on_sources_prepared(
@@ -156,19 +166,24 @@ def _run_docling_task(
                 headers=headers,
             )
 
-        exportable_documents = (
-            ExportableDocument.from_conversion_result(
-                conv_res,
-                source_index=idx,
-                source_uri=(
-                    source_to_public_uri(task.sources[idx])
-                    if idx < len(task.sources)
-                    else str(conv_res.input.file)
-                ),
-                target_document_version=task.target_document_version,
-            )
-            for idx, conv_res in enumerate(conv_results)
-        )
+        def _exportable_documents():
+            for idx, conv_res in enumerate(conv_results):
+                exportable = ExportableDocument.from_conversion_result(
+                    conv_res,
+                    source_index=idx,
+                    source_uri=(
+                        source_to_public_uri(task.sources[idx])
+                        if idx < len(task.sources)
+                        else str(conv_res.input.file)
+                    ),
+                    target_document_version=task.target_document_version,
+                )
+                # Inline timestamps ([mm:ss]) for media transcripts/descriptions
+                # (no-op unless the manager config enables them).
+                conversion_manager.apply_inline_timestamps(exportable.document)
+                yield exportable
+
+        exportable_documents = _exportable_documents()
 
         chunking_options = conversion_manager.parse_chunking_options(
             task.convert_options
@@ -244,8 +259,38 @@ def _run_docling_task(
         raise
     finally:
         with phase_cm("cleanup"):
+            _delete_staged_sources(orchestrator_config, task)
             if workdir.exists():
                 shutil.rmtree(workdir)
+
+
+def _delete_staged_sources(
+    orchestrator_config: RQOrchestratorConfig,
+    task: Task,
+) -> None:
+    """Best-effort delete of staged S3 files after a task ends.
+
+    Runs on success and on failure so neither leaves objects behind. When the
+    deletion fails the staged objects remain until the orchestrator's staging
+    reaper / orphan sweep removes them.
+    """
+    if orchestrator_config.storage_backend != "s3":
+        return
+    staged = [s for s in task.sources if isinstance(s, StagedS3FileSource)]
+    if not staged:
+        return
+    coords = orchestrator_config.staging_s3_coords
+    if coords is None:
+        return
+    try:
+        client = get_staging_client(coords)
+        delete_staged_sources(client, staged)
+    except Exception:
+        _log.warning(
+            "Failed to delete staged S3 objects for task %s",
+            task.task_id,
+            exc_info=True,
+        )
 
 
 class CustomRQWorker(SimpleWorker):
